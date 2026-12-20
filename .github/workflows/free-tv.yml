@@ -7,18 +7,23 @@ on:
     branches: [master]
     paths: ['.github/workflows/free-tv.yml']
 permissions:
-  contents: write
+  contents: read
 concurrency: free-tv-refresh
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           ref: master
+          persist-credentials: false
       - run: curl -fsSL --retry 3 --max-time 60 --max-filesize 12000000 https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8 -o input.m3u8
-      - name: Validate Free-TV and group countries
+      - name: Load alternative public playlists
+        run: |
+          curl -fsSL --retry 2 --max-time 45 https://raw.githubusercontent.com/memet1968konya/tv/master/echo-links/world.json -o world.json
+          curl -fsSL --retry 2 --max-time 45 https://iptv-org.github.io/api/streams.json -o streams.json || true
+      - name: Verify playlists and media, retry matching channels
         shell: python
         run: |
           import re,json,hashlib,urllib.parse,collections,ipaddress
@@ -60,17 +65,129 @@ jobs:
           out=Path('free-tv')
           out.mkdir(exist_ok=True)
           dest=out/'catalog.json'
-          previous=len(json.loads(dest.read_text())) if dest.exists() else 0
+          previous=sum(bool(v[3]) for v in json.loads(dest.read_text()).values()) if (out/"health.json").exists() else 0
           assert len(result)>=max(1000,previous*.80) and sum(bool(x[3]) for x in result.values())>len(result)*.90
           assert {'tr','de'}<={x[0] for x in result.values()}
+          import concurrent.futures as futures, http.client, socket, ssl, threading, time, random
+          from urllib.parse import urlsplit,urljoin
+          context=ssl.create_default_context()
+          limits=collections.defaultdict(lambda:threading.BoundedSemaphore(3))
+          def get(url,end,media=False):
+              for _ in range(4):
+                  u=urlsplit(url)
+                  assert u.scheme in ('http','https') and u.hostname and not u.username and not u.password
+                  host=u.hostname
+                  port=u.port or (443 if u.scheme=='https' else 80)
+                  assert port in (80,443,1935,1936,8000,8080,8443,8081,8888,8001)
+                  with limits[host]:
+                      addresses=socket.getaddrinfo(host,port,socket.AF_INET,socket.SOCK_STREAM)
+                      ip=addresses[0][4][0]
+                      assert ipaddress.ip_address(ip).is_global and not ipaddress.ip_address(ip).is_multicast
+                      timeout=min(5,end-time.monotonic())
+                      if timeout<=0:raise TimeoutError()
+                      c=http.client.HTTPConnection(host,port,timeout=timeout)
+                      try:
+                          c.sock=socket.create_connection((ip,port),timeout)
+                          if u.scheme=='https':c.sock=context.wrap_socket(c.sock,server_hostname=host)
+                          c.request('GET',(u.path or '/')+('?' + u.query if u.query else ''),headers={'User-Agent':'FreeTV-Playlist-Check/1.0','Host':u.netloc,'Accept-Encoding':'identity','Connection':'close'})
+                          with c.getresponse() as r:
+                              if r.status in (301,302,303,307,308):
+                                  url=urljoin(url,r.getheader('Location'))
+                                  continue
+                              assert r.status in (200,206)
+                              return url,r.read(4096 if media else 196608)
+                      finally:c.close()
+              raise ValueError()
+          def playable(url):
+              try:
+                  if urlsplit(url).hostname in ('www.youtube.com','youtube.com','youtu.be','www.twitch.tv'):return False
+                  end=time.monotonic()+14
+                  for _ in range(3):
+                      base,raw=get(url,end)
+                      text=raw.decode('utf-8-sig').strip()
+                      if not text.startswith('#EXTM3U'):return False
+                      links=[s.strip() for s in text.splitlines() if s.strip() and not s.strip().startswith('#')]
+                      if not links:return False
+                      if '#EXT-X-STREAM-INF:' in text:
+                          url=urljoin(base,links[0])
+                          continue
+                      if '#EXTINF:' not in text:return False
+                      _,b=get(urljoin(base,links[-2] if len(links)>1 else links[0]),end,True)
+                      return len(b)>=564 and (b[0]==b[188]==b[376]==71 or b[4:8] in (b'styp',b'moof',b'ftyp',b'sidx') or b.startswith(b'ID3') or (b[0]==255 and b[1]&240==240))
+              except Exception:pass
+              return False
+          def ident(meta):
+              m=re.search(r' tvg-id="([^"]+)"',meta)
+              return m[1].split('@')[0].lower() if m else ''
+          fallback=collections.defaultdict(list)
+          def add(id,url):
+              if id and isinstance(url,str) and url.startswith(('https://','http://')) and url not in fallback[id]:
+                  fallback[id].append(url)
+          for id,url in json.loads(Path('world.json').read_text()).items():add(id,url)
+          try:
+              for s in json.loads(Path('streams.json').read_text()):
+                  if s.get('channel') and not s.get('referrer') and not s.get('user_agent'):
+                      add(s['channel'].lower(),s.get('url'))
+          except (OSError,ValueError,TypeError,AttributeError):pass
+          def check(key):
+              row=result[key]
+              id=ident(row[2])
+              choices=list(dict.fromkeys([row[3]]+fallback.get(id,[])))[:5]
+              for i,url in enumerate(choices):
+                  if url and playable(url):
+                      row[3]=url
+                      return 'backup' if i else 'primary'
+              row[3]=''
+              return 'offline'
+          keys=list(result)
+          random.Random(42).shuffle(keys)
+          alpo='cd121cc04ae1d8597d2d'
+          if alpo in keys:
+              keys.remove(alpo)
+              keys.insert(0,alpo)
+          stats=collections.Counter()
+          report={}
+          with futures.ThreadPoolExecutor(max_workers=20) as pool:
+              tasks={pool.submit(check,k):k for k in keys}
+              for future in futures.as_completed(tasks):
+                  k=tasks[future]
+                  status=future.result()
+                  report[k]=status
+                  stats[status]+=1
+                  if k==alpo:print('ALPO_RESULT',status,flush=True)
+                  if len(report)%250==0:print('CHECKED',len(report),dict(stats),flush=True)
+          print('FINAL_RESULT',dict(stats),flush=True)
+          assert stats['primary']+stats['backup']>=max(100,previous*.50)
+          (out/'health.json').write_text(json.dumps({'counts':stats,'channels':report},sort_keys=True,indent=1)+'\n')
           dest.write_text(json.dumps(result,ensure_ascii=False,indent=1)+'\n')
           (out/'playlist.m3u8').write_bytes(Path('input.m3u8').read_bytes())
           print('FREE_RESULT',len(result),len({x[0] for x in result.values()}),collections.Counter(urllib.parse.urlsplit(x[3]).scheme for x in result.values()))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-free-tv
+          path: |
+            free-tv/catalog.json
+            free-tv/health.json
+            free-tv/playlist.m3u8
+          retention-days: 1
+  publish:
+    needs: refresh
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-free-tv
+          path: free-tv
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f -- free-tv/catalog.json free-tv/playlist.m3u8
+          git add -f -- free-tv/catalog.json free-tv/health.json free-tv/playlist.m3u8
           if ! git diff --cached --quiet; then
-            git commit -m "FREE TV ülke ve kategori listelerini yenile"
+            git commit -m "FREE TV erişilebilir kanalları ve alternatif yayınları güncelle"
             git push origin HEAD:master
           fi
