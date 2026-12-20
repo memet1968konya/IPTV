@@ -1,0 +1,29 @@
+name: ATV Avrupa yenile
+on:
+  schedule:
+    - cron: '24 */4 * * *'
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/atv-avrupa.yml','scripts/atv_avrupa.py','scripts/atv-public.pem']
+permissions:
+  contents: write
+concurrency: atv-avrupa
+jobs:
+  renew:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q playwright==1.56.0
+      - run: python3 scripts/atv_avrupa.py
+      - run: |
+          git add -f worldwide/atv-avrupa.json
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'ATV Avrupa yayın kaydını yenile [skip ci]'
+            git pull --rebase origin master
+            git push origin HEAD:master
+          fi
