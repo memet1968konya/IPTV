@@ -1,0 +1,45 @@
+name: ECHO TV panel checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['cloudflare/echo-tv.mjs','.github/workflows/panel-check.yml']
+permissions:
+  contents: read
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          node --experimental-global-webcrypto --input-type=module <<'JS'
+          import w from './cloudflare/echo-tv.mjs'
+          import fs from 'node:fs'
+          import assert from 'node:assert/strict'
+          const env={PANEL_USER:"test",PANEL_PASS:crypto.randomUUID()},root='https://panel.example'
+          function get(path,cookie=''){return w.fetch(new Request(root+path,{headers:{cookie}}),env)}
+          for(const path of ['/web.json','/youtube.json','/free/ulkeler.json','/ulkeler.json'])assert.equal((await get(path)).status,401)
+          const res=await w.fetch(new Request(root+'/giris',{method:"POST",headers:{origin:root},body:new URLSearchParams({user:env.PANEL_USER,pass:env.PANEL_PASS})}),env)
+          assert.equal(res.status,303)
+          const cookie=res.headers.get('set-cookie').split(';')[0]
+          const html=await (await get('/',cookie)).text()
+          const web={['a'.repeat(20)]:["Test TR","tr","news","https://example.org/a","",0]}
+          const yt={mode:"directory",items:[["Test TR","tr","https://www.youtube.com/@example/live",false]]}
+          global.fetch=async url=>Response.json(url.endsWith('web.json')?web:yt)
+          assert.match(await (await get('/web/tr.m3u')).text(), /#EXTM3U/)
+          assert.equal((await get('/web/kanal/'+'a'.repeat(20))).status,302)
+          for(const tab of ['web','youtube']){
+            const data=await (await get('/'+tab+'.json',cookie)).json()
+            const init='<script>window.fetch=async()=>Response.json('+JSON.stringify(data)+');</script>'
+            const probe='<script>setTimeout(()=>{if(document.querySelector("article") && document.documentElement.scrollWidth<=innerWidth){document.body.dataset.result="ok"}},500)</script>'
+            fs.writeFileSync(tab+'.html',html.replace('<script>',init+'<script>').replace('</html>',probe+'</html>').replaceAll("https://flagcdn.com/w80/","data:,"))
+          }
+          JS
+          for t in web youtube; do
+            google-chrome --headless --no-sandbox --disable-gpu --window-size=390,844 --virtual-time-budget=3000 --dump-dom "file://$PWD/$t.html?$t=1" > "$t.out"
+            grep -q 'data-result="ok"' "$t.out"
+            echo "$t PASS"
+          done
