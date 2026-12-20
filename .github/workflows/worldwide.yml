@@ -1,0 +1,197 @@
+name: WEB TV and YouTube Live
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '47 */6 * * *'
+  push:
+    branches: [master]
+    paths: ['.github/workflows/worldwide.yml']
+permissions:
+  contents: read
+concurrency: worldwide-tv
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0,1,2,3]
+    steps:
+      - run: |
+          for f in streams channels; do
+            curl -fsSL --retry 3 --max-time 80 "https://iptv-org.github.io/api/$f.json" -o "$f.json"
+          done
+      - name: Check HLS playlists and media
+        shell: python
+        env:
+          SHARD: ${{ matrix.part }}
+        run: |
+          import os,json,re,ipaddress,hashlib,collections
+          from pathlib import Path
+          import concurrent.futures as futures, http.client, socket, ssl, threading, time, random
+          from urllib.parse import urlsplit,urljoin
+          context=ssl.create_default_context()
+          limits=collections.defaultdict(lambda:threading.BoundedSemaphore(3))
+          def get(url,end,media=False):
+              for _ in range(4):
+                  u=urlsplit(url)
+                  assert u.scheme in ('http','https') and u.hostname and not u.username and not u.password
+                  host=u.hostname
+                  port=u.port or (443 if u.scheme=='https' else 80)
+                  assert port in (80,443,1935,1936,8000,8080,8443,8081,8888,8001)
+                  with limits[host]:
+                      addresses=socket.getaddrinfo(host,port,socket.AF_INET,socket.SOCK_STREAM)
+                      ip=addresses[0][4][0]
+                      assert ipaddress.ip_address(ip).is_global and not ipaddress.ip_address(ip).is_multicast
+                      timeout=min(5,end-time.monotonic())
+                      if timeout<=0:raise TimeoutError()
+                      c=http.client.HTTPConnection(host,port,timeout=timeout)
+                      try:
+                          c.sock=socket.create_connection((ip,port),timeout)
+                          if u.scheme=='https':c.sock=context.wrap_socket(c.sock,server_hostname=host)
+                          c.request('GET',(u.path or '/')+('?' + u.query if u.query else ''),headers={'User-Agent':'FreeTV-Playlist-Check/1.0','Host':u.netloc,'Accept-Encoding':'identity','Connection':'close'})
+                          with c.getresponse() as r:
+                              if r.status in (301,302,303,307,308):
+                                  url=urljoin(url,r.getheader('Location'))
+                                  continue
+                              assert r.status in (200,206)
+                              return url,r.read(4096 if media else 196608)
+                      finally:c.close()
+              raise ValueError()
+          def playable(url):
+              try:
+                  if urlsplit(url).hostname in ('www.youtube.com','youtube.com','youtu.be','www.twitch.tv'):return False
+                  end=time.monotonic()+14
+                  for _ in range(3):
+                      base,raw=get(url,end)
+                      text=raw.decode('utf-8-sig').strip()
+                      if not text.startswith('#EXTM3U'):return False
+                      links=[s.strip() for s in text.splitlines() if s.strip() and not s.strip().startswith('#')]
+                      if not links:return False
+                      if '#EXT-X-STREAM-INF:' in text:
+                          url=urljoin(base,links[0])
+                          continue
+                      if '#EXTINF:' not in text:return False
+                      _,b=get(urljoin(base,links[-2] if len(links)>1 else links[0]),end,True)
+                      return len(b)>=564 and (b[0]==b[188]==b[376]==71 or b[4:8] in (b'styp',b'moof',b'ftyp',b'sidx') or b.startswith(b'ID3') or (b[0]==255 and b[1]&240==240))
+              except Exception:pass
+              return False
+          def read(p):return json.loads(Path(p).read_text())
+          def key(s):return hashlib.sha256(s.lower().encode()).hexdigest()[:20]
+          def accepted(u):
+              try:
+                  x=urlsplit(u)
+                  return x.scheme in ('http','https') and x.hostname and not x.username and not x.password and not re.search(r'[\s\\]',u)
+              except Exception:return False
+          def clean(s):return re.sub(r'[\x00-\x1f"<>]',' ',s).strip()[:130]
+          channels={c['id']:c for c in read('channels.json') if not c.get('is_nsfw') and not c.get('closed') and re.fullmatch('[A-Z]{2}',c.get('country') or '')}
+          pool=collections.defaultdict(list)
+          for s in read('streams.json'):
+              i=s.get('channel')
+              u=s.get('url','')
+              if i not in channels or not accepted(u) or s.get('referrer') or s.get('user_agent'):continue
+              if '.m3u8' not in u.lower() or re.search(r'(?i)[?&](token|key|auth|signature|expires)=',u):continue
+              if u not in pool[i]:pool[i].append(u)
+          assert len(pool)>1000
+          shard=int(os.environ['SHARD'])
+          ids=[i for i in pool if int(key(i),16)%4==shard]
+          random.Random(42).shuffle(ids)
+          def verify(i):
+              c=channels[i]
+              site=c.get('website') or ''
+              for n,u in enumerate(pool[i][:4]):
+                  if playable(u):
+                      return [clean(c['name']),c['country'].lower(),(c.get('categories') or ['general'])[0],u,site if accepted(site) else '',n]
+          with futures.ThreadPoolExecutor(max_workers=14) as ex:
+              rows={key(i):v for i,v in zip(ids,ex.map(verify,ids)) if v}
+          print('WEB',shard,len(ids),len(rows))
+          assert len(rows)>20
+          Path('part'+str(shard)+'.json').write_text(json.dumps(rows,ensure_ascii=False))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-part-${{ matrix.part }}
+          path: part*.json
+          retention-days: 1
+  publish:
+    needs: web
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: web-part-*
+          merge-multiple: true
+          path: parts
+      - run: curl -fsSL --retry 3 --max-time 60 https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8 -o youtube.m3u8
+      - name: Merge countries and YouTube directory
+        shell: python
+        env:
+          YT_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+        run: |
+          import json,re,os,urllib.request,urllib.parse,datetime,html
+          from pathlib import Path
+          def read(p):return json.loads(Path(p).read_text())
+          d=Path('worldwide')
+          d.mkdir(exist_ok=True)
+          def write(name,obj):(d/name).write_text(json.dumps(obj,ensure_ascii=False,sort_keys=True,separators=(',',':'))+'\n')
+          web={}
+          seen=set()
+          for n in range(4):
+              for k,row in sorted(read('parts/part'+str(n)+'.json').items()):
+                  if row[3] not in seen:
+                      web[k]=row
+                      seen.add(row[3])
+          old=d/'web.json'
+          assert len(web)>300 and (not old.exists() or len(web)>=len(read(old))*.60)
+          write('web.json',web)
+          yt={}
+          meta=''
+          for line in Path('youtube.m3u8').read_text().splitlines():
+              if line.startswith('#EXTINF:'):meta=line
+              if not line.startswith(('https://www.youtube.com/','https://youtube.com/','https://youtu.be/')):continue
+              def attr(name):
+                  m=re.search(' '+name+'="([^"]*)"',meta)
+                  return m[1] if m else ''
+              cc=attr('tvg-country').lower()
+              if not re.fullmatch('[a-z]{2}',cc):cc=''
+              name=(attr('tvg-name') or meta.split(',',1)[-1]).replace('Ⓨ','').strip()
+              yt[line]=[name,cc,line,False]
+          assert len(yt)>25
+          api=os.getenv('YT_KEY','')
+          state='directory'
+          if api:
+              def call(method,**opts):
+                  url='https://www.googleapis.com/youtube/v3/'+method+'?'+urllib.parse.urlencode(opts)
+                  req=urllib.request.Request(url,headers={'X-Goog-Api-Key':api})
+                  with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)['items']
+              try:
+                  queries=['live TV news','canlı tv haber','Nachrichten live TV','noticias en vivo TV','أخبار مباشر','journal TV direct','समाचार लाइव','notícias ao vivo','diretta tv news','ライブ ニュース','berita tv live','뉴스 실시간']
+                  offset=(int(datetime.datetime.now(datetime.timezone.utc).timestamp())//21600*3)%len(queries)
+                  live={}
+                  for q in queries[offset:offset+3]:
+                      for x in call('search',part='snippet',type='video',eventType='live',videoEmbeddable='true',safeSearch='strict',maxResults=50,q=q):
+                          s=x['snippet']
+                          if s['liveBroadcastContent']=='live':live.setdefault(s['channelId'],[html.unescape(s['channelTitle']),'','https://www.youtube.com/watch?v='+x['id']['videoId'],True])
+                  ids=list(live)
+                  for p in range(0,len(ids),50):
+                      for x in call('channels',part='snippet',id=','.join(ids[p:p+50]),maxResults=50):
+                          live[x['id']][1]=x['snippet'].get('country','').lower()
+                  for row in live.values():yt[row[2]]=row
+                  state='api'
+              except Exception:state='api_error'
+          print('RESULT',len(web),len({x[1] for x in web.values()}),len(yt),state)
+          write('youtube.json',{'mode':state,'items':list(yt.values())})
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f -- worldwide/web.json worldwide/youtube.json
+          if ! git diff --cached --quiet; then
+            git commit -m "WEB TV ve YouTube listelerini güncelle"
+            git pull --rebase origin master
+            git push origin HEAD:master
+          fi
